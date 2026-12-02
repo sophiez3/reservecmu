@@ -22,11 +22,23 @@ export class ApiError extends Error {
   status: number
   constructor(status: number, msg: string) { super(msg); this.status = status }
 }
-const BASE = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
+// Same origin: Vercel routes /api/* to the backend; in dev, Vite proxies /api to it (see vite.config.ts).
+const BASE = import.meta.env.VITE_API_URL ?? '/api'
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(BASE + path, { headers: { 'Content-Type': 'application/json' }, ...init })
-  if (!r.ok) throw new ApiError(r.status, (await r.json().catch(() => ({ detail: r.statusText }))).detail ?? r.statusText)
+  let r: Response
+  try { r = await fetch(BASE + path, { headers: { 'Content-Type': 'application/json' }, ...init }) }
+  catch { throw new ApiError(0, 'Can’t reach the server. Is the backend running?') }
+  const isJson = (r.headers.get('content-type') ?? '').includes('json')
+  if (!r.ok) {
+    const body = isJson ? await r.json().catch(() => null) : null
+    const detail = body && typeof body.detail === 'string' ? body.detail : null
+    if (r.status === 404 && (!detail || detail === 'Not Found'))
+      throw new ApiError(404, `The API wasn’t found at ${BASE}${path}. The backend may not be running, or an older version is still running on port 8000. Stop every backend terminal, start the latest one, then restart both servers.`)
+    if (r.status >= 500 && !detail) throw new ApiError(r.status, 'Can’t reach the backend. Is it running on port 8000?')
+    throw new ApiError(r.status, detail ?? r.statusText)
+  }
+  if (!isJson) throw new ApiError(502, 'The server returned a web page instead of data. The dev proxy to the backend isn’t active: restart npm run dev.')
   return r.json()
 }
 

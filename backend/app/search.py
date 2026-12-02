@@ -18,6 +18,7 @@ class SearchParams(BaseModel):
     min_capacity: Optional[int] = Field(None, ge=1, le=2000)
     space_types: Optional[list[str]] = None
     building: Optional[str] = Field(None, description="substring match")
+    exclude_buildings: Optional[list[str]] = Field(None, description="skip spaces whose building contains any of these, e.g. [\"Baker Hall\"] for \"not in Baker Hall\"")
     amenities: Optional[list[str]] = Field(None, description="all required; values from the amenity list")
     table_type: Optional[Literal["collaborative", "individual"]] = None
     noise_max: Optional[int] = Field(None, ge=1, le=3, description="1 silent, 2 quiet, 3 lively")
@@ -67,6 +68,7 @@ def search(conn, p: SearchParams, today: str):
         if p.min_capacity and (r["max_capacity"] or 0) < p.min_capacity: continue
         if p.space_types and r["space_type"].lower() not in [t.lower() for t in p.space_types]: continue
         if p.building and p.building.lower() not in (r["building"] or "").lower(): continue
+        if p.exclude_buildings and any(x.lower() in (r["building"] or "").lower() for x in p.exclude_buildings): continue
         have = amen.get(sid, set())
         if p.amenities and not set(p.amenities) <= have: continue
         if p.table_type and r["table_type"] not in (p.table_type, "flexible", None): continue

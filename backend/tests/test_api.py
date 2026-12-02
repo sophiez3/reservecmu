@@ -144,13 +144,45 @@ def test_list_query_params_work_for_the_frontend(client):
     assert len(client.get("/spaces", params={"limit": 200, "require_availability": "false", "affiliation": "Heinz"}).json()) > 100
 
 
-def test_provider_failure_returns_readable_502(client, monkeypatch):
+def test_out_of_credits_falls_back_to_basic_search(client, monkeypatch):
     from app import agent, config
     monkeypatch.setattr(config, "OPENROUTER_API_KEY", "x")
-    async def boom(*a, **k): raise agent.ProviderError("OpenRouter 401: No auth credentials found")
+    async def boom(*a, **k): raise agent.ProviderError("OpenRouter 402: This request would exceed your available credits")
     monkeypatch.setattr(agent, "recommend", boom)
-    r = client.post("/agent/recommend", json={"query": "quiet room for 4"})
-    assert r.status_code == 502 and "401" in r.json()["detail"]
+    r = client.post("/agent/recommend", json={"query": "computer lab for 4 at 2pm"})
+    j = r.json()
+    assert r.status_code == 200 and j["fallback"] is True and "out of credits" in j["summary"] and j["recommendations"]
+    assert all(x["space"]["space_type"] == "Computer Lab" for x in j["recommendations"])
+
+def test_no_api_key_still_answers_with_basic_search(client, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "")
+    j = client.post("/agent/recommend", json={"query": "room with a projector for 20"}).json()
+    assert j["fallback"] is True and "isn’t switched on" in j["summary"] and j["recommendations"]
+
+def test_same_question_is_served_from_cache_without_a_second_ai_call(client, monkeypatch):
+    from app import agent, config
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "x"); calls = []
+    async def ok(*a, **k): calls.append(1); return {"summary": "fine", "recommendations": []}
+    monkeypatch.setattr(agent, "recommend", ok)
+    for _ in range(3): client.post("/agent/recommend", json={"query": "Quiet room for 4 "})
+    assert len(calls) == 1
+
+def test_visitor_limit_switches_to_basic_search(client, monkeypatch):
+    from app import agent, config
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "x"); monkeypatch.setattr(config, "AI_HOURLY_PER_VISITOR", 1); calls = []
+    async def ok(*a, **k): calls.append(1); return {"summary": "fine", "recommendations": []}
+    monkeypatch.setattr(agent, "recommend", ok)
+    client.post("/agent/recommend", json={"query": "first question here"})
+    j = client.post("/agent/recommend", json={"query": "a different question for 6"}).json()
+    assert len(calls) == 1 and j["fallback"] is True and "usage limit" in j["summary"]
+
+def test_basic_parser_understands_common_requests():
+    from app.fallback import parse
+    f, _ = parse("Quiet room for 4 with a whiteboard at 2:30pm tomorrow", 600, "2026-11-20")
+    assert f["min_capacity"] == 4 and f["start_time"] == "14:30" and f["date"] == "2026-11-21" and f["amenities"] == ["whiteboard"] and f["noise_max"] == 2
+    f, _ = parse("gym space tonight", 600, "2026-11-20")
+    assert f["space_types"] == ["Fitness / Gym"] and f["start_time"] == "19:00"
 
 @pytest.mark.asyncio
 async def test_agent_turns_http_error_into_provider_error(client):
@@ -221,11 +253,111 @@ async def test_agent_is_nudged_to_search_first(client):
     assert len(out["recommendations"]) == 1
 
 
-def test_demo_mode_loads_sample_data_on_startup(tmp_path, monkeypatch):
+def test_demo_mode_follows_the_calendar(tmp_path, monkeypatch):
+    import datetime, zoneinfo
+    from pathlib import Path
     from fastapi.testclient import TestClient
-    from app import config, main
-    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "d.db")); monkeypatch.setattr(config, "DEMO_MODE", True); monkeypatch.setattr(config, "DATA_DIR", DATA)
+    from app import config, db, main
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "d.db")); monkeypatch.setattr(config, "DEMO_MODE", True); monkeypatch.setattr(db, "DATA_DIR", Path(DATA))
+    day = {"d": "2030-01-05"}
+    monkeypatch.setattr(db, "_demo_date", lambda: day["d"])
+    monkeypatch.setattr(main, "now_local", lambda: datetime.datetime.fromisoformat(day["d"] + "T11:00:00").replace(tzinfo=zoneinfo.ZoneInfo("America/New_York")))
     with TestClient(main.app) as c:
-        m = c.get("/meta").json()
-        assert m["has_current_data"] is True and m["demo_mode"] is True
-        assert len(c.get("/spaces", params={"amenities": "computers", "limit": 50}).json()) > 0
+        m = c.get("/meta").json(); assert m["has_current_data"] and m["demo_mode"]
+        for d in ("2030-01-05", "2030-01-06", "2030-01-07"):            # today + the next two days (so "tomorrow morning" works)
+            assert c.get("/spaces", params={"date": d, "limit": 5}).json(), d
+        assert c.get("/spaces", params={"date": "2030-01-08", "limit": 5}).json() == []
+        day["d"] = "2030-02-10"                                           # a new day later: re-stamped automatically
+        assert c.get("/meta").json()["has_current_data"]
+        assert c.get("/spaces", params={"date": "2030-02-11", "amenities": "computers", "limit": 5}).json()
+
+def test_vercel_api_prefix_is_accepted(client):
+    assert client.get("/api/meta").status_code == 200 and client.get("/api/health").json() == {"ok": True}
+
+
+def test_provider_choice(monkeypatch):
+    from app import agent, config
+    assert agent.llm_settings()["name"] == "OpenRouter"                       # nothing configured
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "g"); assert agent.llm_settings()["name"] == "Gemini"   # a Gemini key is enough
+    monkeypatch.setattr(config, "LLM_PROVIDER", "openrouter"); assert agent.llm_settings()["name"] == "OpenRouter"   # explicit choice wins
+
+@pytest.mark.asyncio
+async def test_gemini_request_shape_and_error_parsing(client, monkeypatch):
+    from app import agent, config, db
+    monkeypatch.setattr(config, "LLM_PROVIDER", "gemini"); monkeypatch.setattr(config, "GEMINI_API_KEY", "g-key")
+    seen = []
+    def h(req):
+        seen.append((str(req.url), req.headers["authorization"], json.loads(req.content), dict(req.headers)))
+        return httpx.Response(429, json=[{"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}}])   # Gemini sends a list
+    http = httpx.AsyncClient(transport=httpx.MockTransport(h))
+    with pytest.raises(agent.ProviderError, match="Gemini 429.*Quota exceeded"):
+        await agent.recommend(db.connect(), "room for 4", "2026-11-14", "11:00", {}, client=http)
+    url, auth, body, headers = seen[0]
+    assert url.startswith("https://generativelanguage.googleapis.com/v1beta/openai/") and auth == "Bearer g-key"
+    assert body["reasoning_effort"] == "low" and body["max_tokens"] == 4096 and "x-title" not in headers
+
+def test_meta_reports_active_ai_provider(client, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "g")
+    assert client.get("/meta").json()["ai"]["name"] == "Gemini"
+
+
+# ---------- retries, fallback model, "not in X", after-hours ----------
+def _chat_ok(model_seen=None):
+    return {"choices": [{"message": {"role": "assistant", "content": json.dumps({"summary": "ok", "recommendations": []})}}]}
+
+@pytest.mark.asyncio
+async def test_brief_overload_is_retried(client, monkeypatch):
+    from app import agent, config, db
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "g"); monkeypatch.setattr(agent, "RETRY_DELAY", 0); calls = []
+    def h(req):
+        calls.append(1)
+        if len(calls) < 3: return httpx.Response(503, json=[{"error": {"message": "This model is currently experiencing high demand."}}])
+        return httpx.Response(200, json=_chat_ok())
+    http = httpx.AsyncClient(transport=httpx.MockTransport(h))
+    # the model's first reply has no tool call, so the agent nudges once; that is a 4th call. Only the 503 handling matters here.
+    out = await agent.recommend(db.connect(), "room for 4", "2026-11-14", "11:00", {}, client=http)
+    assert len(calls) >= 3 and "summary" in out
+
+@pytest.mark.asyncio
+async def test_overloaded_model_falls_back_to_second_model(client, monkeypatch):
+    from app import agent, config, db
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "g"); monkeypatch.setattr(config, "GEMINI_FALLBACK_MODEL", "gemini-backup"); monkeypatch.setattr(agent, "RETRY_DELAY", 0); models = []
+    def h(req):
+        m = json.loads(req.content)["model"]; models.append(m)
+        return httpx.Response(503, json={"error": {"message": "overloaded"}}) if m == config.GEMINI_MODEL else httpx.Response(200, json=_chat_ok())
+    http = httpx.AsyncClient(transport=httpx.MockTransport(h))
+    await agent.recommend(db.connect(), "room for 4", "2026-11-14", "11:00", {}, client=http)
+    assert models[:4] == [config.GEMINI_MODEL] * 3 + ["gemini-backup"]     # 1 try + 2 retries, then the backup
+
+@pytest.mark.asyncio
+async def test_persistent_overload_without_backup_raises_for_the_fallback_search(client, monkeypatch):
+    from app import agent, config, db
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "g"); monkeypatch.setattr(agent, "RETRY_DELAY", 0)
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(503, json=[{"error": {"message": "high demand"}}])))
+    with pytest.raises(agent.ProviderError, match="Gemini 503.*high demand"):
+        await agent.recommend(db.connect(), "room for 4", "2026-11-14", "11:00", {}, client=http)
+
+def test_not_in_building_is_understood_and_enforced(client):
+    from app import db, fallback
+    c = db.connect(); b = [r[0] for r in c.execute("SELECT DISTINCT building FROM spaces")]
+    f, understood = fallback.parse("I want a room to study with 10 people and not in baker hall", 600, "2026-11-14", b)
+    assert f["min_capacity"] == 10 and f["exclude_buildings"] == ["Baker Hall"] and "not in Baker Hall" in understood
+    out = fallback.recommend_basic(c, "room for 10 people and not in baker hall", "2026-11-14", "11:00")
+    assert out["recommendations"] and all(r["space"]["building"] != "Baker Hall" for r in out["recommendations"])
+    f, _ = fallback.parse("a room in Gates Hillman Center for 4", 600, "2026-11-14", b)
+    assert f["building"] == "Gates Hillman Center" and "exclude_buildings" not in f
+
+def test_search_exclude_buildings_filter(client):
+    from app import db, search
+    c = db.connect()
+    every = search.search(c, search.SearchParams(limit=200), "2026-11-14")
+    kept = search.search(c, search.SearchParams(limit=200, exclude_buildings=["baker"]), "2026-11-14")
+    assert any(s["building"] == "Baker Hall" for s in every) and not any(s["building"] == "Baker Hall" for s in kept)
+
+def test_after_hours_basic_search_looks_at_tomorrow():
+    from app.fallback import parse
+    f, understood = parse("quiet room for 4", 23 * 60 + 10, "2026-11-20")
+    assert f["date"] == "2026-11-21" and "start_time" not in f and any("late" in u for u in understood)
+    f, _ = parse("quiet room for 4 at 2pm", 23 * 60 + 10, "2026-11-20")      # an explicit time is respected
+    assert "date" not in f and f["start_time"] == "14:00"

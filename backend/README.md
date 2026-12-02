@@ -46,3 +46,9 @@ Set `REFRESH_ENABLED=1` and the API server runs the same sync every `REFRESH_SEC
 
 ## Before production
 Replace SQLite with Postgres if multiple workers write feedback; add CMU SSO so only people who booked can rate; rate-limit `/agent/recommend` and `/feedback`.
+
+## Troubleshooting (added)
+- `python -m app.doctor` checks the database, today's data, the API key and a sample search, and prints a fix for each problem.
+- Demo mode is ON by default (`DEMO_MODE=0` turns it off): on each request, if sample availability doesn't yet exist for today and the next `DEMO_DAYS-1` days (default 3), `data/*.txt` is stamped onto those dates. It also covers a fresh Vercel instance, which first builds its database from `data/` (`db.ensure_built`).
+- Assistant errors now show OpenRouter's reason (for example 401 bad key, 402 credits, 404 model without tool support). `OPENROUTER_MAX_TOKENS` caps each reply.
+- The API also answers under an `/api` prefix (used by Vercel and the Vite dev proxy).

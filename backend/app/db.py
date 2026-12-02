@@ -1,4 +1,7 @@
-import sqlite3
+import logging, os, sqlite3, threading
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
 from . import config
 
 SCHEMA = """
@@ -35,8 +38,45 @@ def init(conn: sqlite3.Connection) -> None:
     if "active" not in [r[1] for r in conn.execute("PRAGMA table_info(spaces)")]:   # migrate DBs created before this column
         conn.execute("ALTER TABLE spaces ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
 
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+_built = False
+_lock = threading.Lock()
+
+def ensure_built() -> None:
+    """Build the database from data/*.txt if it doesn't exist (e.g. a fresh Vercel instance)."""
+    global _built
+    if _built: return
+    with _lock:
+        if _built: return
+        if not os.path.exists(config.DB_PATH):
+            from .ingest import ingest  # local import: ingest imports this module
+            conn = connect()
+            try: ingest(str(DATA_DIR / "raw_pages.txt"), str(DATA_DIR / "availability.txt"), conn)
+            finally: conn.close()
+        _built = True
+
+def _demo_date():
+    return datetime.now(ZoneInfo(config.TIMEZONE)).date().isoformat() if config.DEMO_MODE else None
+
+def ensure_demo_current(conn: sqlite3.Connection) -> None:
+    """DEMO_MODE only: make sure sample availability exists for today and the next DEMO_DAYS-1 days.
+    Cheap when already done (one indexed query); re-runs automatically on each new calendar day."""
+    today = datetime.fromisoformat(_demo_date())
+    days = [(today + timedelta(days=i)).date().isoformat() for i in range(config.DEMO_DAYS)]
+    init(conn)
+    if conn.execute("SELECT 1 FROM availability_dates WHERE date=?", (days[-1],)).fetchone(): return
+    with _lock:
+        if conn.execute("SELECT 1 FROM availability_dates WHERE date=?", (days[-1],)).fetchone(): return   # another request did it
+        from .ingest import load_availability, load_spaces, read_stream
+        load_spaces(conn, read_stream(str(DATA_DIR / "raw_pages.txt")))
+        pages = read_stream(str(DATA_DIR / "availability.txt"))
+        for d in days: load_availability(conn, pages, as_date=d)
+    logging.getLogger("uvicorn.error").warning("DEMO MODE: sample availability stamped on %s. These free times are NOT real.", ", ".join(days))
+
 def get_db():  # FastAPI dependency
+    ensure_built()
     conn = connect()
+    if config.DEMO_MODE: ensure_demo_current(conn)
     try:
         yield conn
     finally:
